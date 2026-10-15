@@ -25,6 +25,7 @@ Per-upstream health is exported on METRICS_PORT (/metrics), so a scrape can tell
 
 import json
 import logging
+import math
 import os
 import threading
 import time
@@ -53,6 +54,11 @@ INFER_TIMEOUT_MS = int(os.environ.get("INFER_TIMEOUT_MS", "800"))
 MODEL_TIMEOUT_MS = int(os.environ.get("MODEL_TIMEOUT_MS", "5000"))
 COOLDOWN_S = float(os.environ.get("COOLDOWN_S", "3"))
 MAX_COOLDOWN_S = float(os.environ.get("MAX_COOLDOWN_S", "60"))
+# The largest exponent the backoff ever needs: COOLDOWN_S * 2**shift >=
+# MAX_COOLDOWN_S, so min() picks MAX_COOLDOWN_S from here on. Keeps the exponent
+# small enough that both the int->float conversion and the float result stay in
+# range no matter how long an upstream has been down.
+COOLDOWN_MAX_SHIFT = max(0, math.ceil(math.log2(MAX_COOLDOWN_S / COOLDOWN_S))) if COOLDOWN_S > 0 else 0
 METRICS_PORT = int(os.environ.get("METRICS_PORT", "9090"))
 PROBE_INTERVAL_S = float(os.environ.get("PROBE_INTERVAL_S", "30"))
 
@@ -119,7 +125,13 @@ class Upstream:
 
     def _fail(self, reason):
         self.failures += 1
-        backoff = min(COOLDOWN_S * 2 ** (self.failures - 1), MAX_COOLDOWN_S)
+        # Compute the backoff in float: `2 ** (failures - 1)` is an int, and an
+        # upstream that stays down for a few days reaches an exponent large enough
+        # to overflow the float conversion in min() -- which raised OverflowError,
+        # killed probe_loop, and (since only the probe re-admits an upstream)
+        # wedged this endpoint for good. Cap the exponent instead: anything past
+        # the cap is already MAX_COOLDOWN_S.
+        backoff = min(COOLDOWN_S * 2.0 ** min(self.failures - 1, COOLDOWN_MAX_SHIFT), MAX_COOLDOWN_S)
         self.parked_until = time.monotonic() + backoff
         log.warning(
             "upstream %s unavailable (%s); retry in %.0fs", self.endpoint, reason, backoff
@@ -165,14 +177,23 @@ def probe_loop():
     what keeps `relay_upstream_up` honest for the local fallback: nothing else
     ever touches it while the primary is answering, so a dead fallback would
     otherwise stay invisible until a failover needed it.
+
+    This loop is the only thing that re-admits a parked upstream, so it must never
+    be allowed to die: an exception escaping the loop (let alone the thread) means
+    a parked primary is never retried again, and the endpoint answers from the
+    fallback until the pod restarts. Each probe is therefore individually guarded,
+    and the loop is wrapped so a failure only costs one interval.
     """
     while True:
         time.sleep(PROBE_INTERVAL_S)
-        with _lock:
-            for upstream in _upstreams:
-                if upstream.parked:
-                    continue
-                upstream.request(PROBE_FRAMES, INFER_TIMEOUT_MS)
+        for upstream in _upstreams:
+            try:
+                with _lock:
+                    if upstream.parked:
+                        continue
+                    upstream.request(PROBE_FRAMES, INFER_TIMEOUT_MS)
+            except Exception:
+                log.exception("probe of %s failed", upstream.endpoint)
 
 
 def render_metrics():
